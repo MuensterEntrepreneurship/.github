@@ -21,6 +21,11 @@ name: release
 # sciebo-v<version>.mcpb. Er ist Präfix aller Dateinamen und - im
 # Sciebo-Schritt - das einzige Kriterium, welche Dateien dort gelöscht werden dürfen.
 #
+# Die Laufzeit (runtime) ist python, wenn der Aufrufer nichts angibt: Version aus
+# pyproject.toml, Installationstest mit uv. Mit runtime: node baut der Workflow den
+# Server vor dem Packen mit npm ci und npm run build, nimmt die Version aus
+# package.json und startet jedes Bundle mit node. Python-Aufrufer merken davon nichts.
+#
 # Aufruf, Ein- und Ausgaben, Anforderungen an das aufrufende Repo: docs/release.md.
 # Aufrufer referenzieren den verschobenen Tag `v1`, nicht `main`.
 
@@ -31,6 +36,11 @@ on:
         description: "Kurzname des Bundles und Präfix aller Dateinamen, z.B. sciebo. Muss ^[a-z0-9]+(-[a-z0-9]+)*$ entsprechen."
         required: true
         type: string
+      runtime:
+        description: "Laufzeit des Servers: python (Standard, pyproject.toml und uv) oder node (package.json, npm run build, ein gebündelter Einstiegspunkt)."
+        required: false
+        type: string
+        default: python
     outputs:
       slug:
         description: "Der validierte Slug - Job 2 bekommt genau diesen Wert, nicht noch einmal ein Literal"
@@ -76,13 +86,18 @@ jobs:
     steps:
       # Zuerst prüfen, noch vor dem Checkout: ein falscher Slug oder ein Tag im
       # falschen Schema soll scheitern, bevor irgendetwas passiert.
-      - name: Slug und Tag prüfen
+      - name: Slug, Laufzeit und Tag prüfen
         id: parse
         env:
           SLUG: ${{ inputs.slug }}
+          RUNTIME: ${{ inputs.runtime }}
         run: |
           if ! [[ "$SLUG" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
             echo "::error::Ungültiger slug '$SLUG' - erlaubt ist ^[a-z0-9]+(-[a-z0-9]+)*\$"
+            exit 1
+          fi
+          if [ "$RUNTIME" != "python" ] && [ "$RUNTIME" != "node" ]; then
+            echo "::error::Ungültige runtime '$RUNTIME' - erlaubt sind python und node"
             exit 1
           fi
           # `on: push: tags: [v*]` beim Aufrufer trifft auch v1 oder version-x;
@@ -98,22 +113,26 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Slug: $SLUG - Version: $VERSION - Repo: $GITHUB_REPOSITORY"
+          echo "Slug: $SLUG - Laufzeit: $RUNTIME - Version: $VERSION - Repo: $GITHUB_REPOSITORY"
 
       # Checkt das AUFRUFENDE Repo am Tag aus (github.repository / github.ref sind
       # die des Aufrufers). Tiefe 1 genügt: `git tag -f latest` markiert HEAD, und
       # `git push -f` braucht den bisherigen Stand von `latest` nicht zu kennen.
       # persist-credentials bleibt an (Default) - der Tag-Push hängt daran.
       - uses: actions/checkout@v7
+      # Ein Node-Server wird mit dem Node gebaut und getestet, das Claude Desktop
+      # mitbringt (24); für Python-Aufrufer bleibt es bei 22, das hier nur mcpb und
+      # die Prüfskripte ausführt.
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ inputs.runtime == 'node' && '24' || '22' }}
 
       - name: Manifest gegen Tag prüfen
         id: manifest
         env:
           VERSION: ${{ steps.parse.outputs.version }}
           SLUG: ${{ steps.parse.outputs.slug }}
+          RUNTIME: ${{ inputs.runtime }}
         run: |
           if [ ! -f manifest.json ]; then
             echo "::error::Keine manifest.json im Wurzelverzeichnis - das Repo IST das Bundle-Verzeichnis"
@@ -128,17 +147,52 @@ jobs:
           # technischer Präfix der Dateinamen. Fehlt display_name, fällt es auf den Slug zurück.
           TITLE=$(node -p "require('./manifest.json').display_name || process.env.SLUG")
           echo "title=$TITLE" >> "$GITHUB_OUTPUT"
-          # Dieselbe Prüfung für pyproject.toml: genau dieser Drift lief bei
-          # github-access schon einmal auseinander (Version 1.2.0 in manifest.json,
-          # 1.1.1 in pyproject.toml).
-          PYPROJECT_VERSION=$(python3 -c 'import tomllib,sys; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
-          if [ "$PYPROJECT_VERSION" != "$VERSION" ]; then
-            echo "::error::Tag-Version '$VERSION' passt nicht zur pyproject.toml-Version '$PYPROJECT_VERSION'"
+          # Manifest und Laufzeit müssen zusammenpassen: ein Node-Manifest mit dem
+          # Python-Installationstest liefe sonst durch, ohne dass je gebaut wurde.
+          SERVER_TYPE=$(node -p "require('./manifest.json').server?.type")
+          if [ "$RUNTIME" = "node" ] && [ "$SERVER_TYPE" != "node" ]; then
+            echo "::error::runtime node, aber server.type in manifest.json ist '$SERVER_TYPE'"
             exit 1
+          fi
+          if [ "$RUNTIME" = "python" ] && [ "$SERVER_TYPE" = "node" ]; then
+            echo "::error::server.type in manifest.json ist node - der Aufrufer muss runtime: node setzen"
+            exit 1
+          fi
+          if [ "$RUNTIME" = "node" ]; then
+            # Dieselbe Prüfung für package.json, aus der ein Node-Server seine
+            # Version meldet.
+            PACKAGE_VERSION=$(node -p "require('./package.json').version")
+            if [ "$PACKAGE_VERSION" != "$VERSION" ]; then
+              echo "::error::Tag-Version '$VERSION' passt nicht zur package.json-Version '$PACKAGE_VERSION'"
+              exit 1
+            fi
+          else
+            # Dieselbe Prüfung für pyproject.toml: genau dieser Drift lief bei
+            # github-access schon einmal auseinander (Version 1.2.0 in manifest.json,
+            # 1.1.1 in pyproject.toml).
+            PYPROJECT_VERSION=$(python3 -c 'import tomllib,sys; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+            if [ "$PYPROJECT_VERSION" != "$VERSION" ]; then
+              echo "::error::Tag-Version '$VERSION' passt nicht zur pyproject.toml-Version '$PYPROJECT_VERSION'"
+              exit 1
+            fi
           fi
 
       - name: Manifest validieren
         run: npx --yes "@anthropic-ai/mcpb@$MCPB_VERSION" validate manifest.json
+
+      # Ein Node-Server liegt im Repo als Quelltext; ins Bundle kommt, was
+      # npm run build daraus macht, ein Einstiegspunkt mit allen Abhängigkeiten
+      # (server.entry_point). npm ci installiert genau package-lock.json. Was dabei in
+      # node_modules/ landet, hält .mcpbignore aus dem Bundle; der Schritt
+      # "Bundle-Inhalt prüfen" misst das nach.
+      - name: Node-Server bauen
+        if: inputs.runtime == 'node'
+        run: |
+          npm ci
+          npm run build
+          ENTRY=$(node -p "require('./manifest.json').server.entry_point")
+          [ -f "$ENTRY" ] || { echo "::error::npm run build hat server.entry_point '$ENTRY' nicht erzeugt"; exit 1; }
+          echo "Gebaut: $ENTRY ($(wc -c < "$ENTRY") Bytes)"
 
       - name: Tools-Anzeige gegen ENABLED_TOOLS prüfen
         run: |
@@ -242,13 +296,24 @@ jobs:
       # Bundle-Verzeichnis. mcpb schließt .git, .gitignore, .mcpbignore, .env*,
       # *.mcpb u.a. selbst aus - .github/, dist/ und .claude/ aber nicht. Die
       # gehören in jede .mcpbignore; hier wird das nachgemessen statt gehofft.
+      #
+      # Ein Node-Bundle bringt seine Abhängigkeiten im gebauten Einstiegspunkt mit.
+      # Läge node_modules/ darin, wären es die Werkzeuge des Baus (TypeScript, ESLint,
+      # Tests), und der Installationstest unten bewiese nicht mehr, dass der
+      # Einstiegspunkt allein startet.
       - name: Bundle-Inhalt prüfen
+        env:
+          RUNTIME: ${{ inputs.runtime }}
         run: |
           for MCPB in "$RUNNER_TEMP"/dist/*.mcpb; do
             echo "== $(basename "$MCPB")"
             unzip -Z1 "$MCPB"
             if unzip -Z1 "$MCPB" | grep -qE '^(\.github/|dist/|\.claude/)'; then
               echo "::error::$(basename "$MCPB") enthält .github/, dist/ oder .claude/ - bitte in .mcpbignore aufnehmen"
+              exit 1
+            fi
+            if [ "$RUNTIME" = "node" ] && unzip -Z1 "$MCPB" | grep -qE '(^|/)node_modules/'; then
+              echo "::error::$(basename "$MCPB") enthält node_modules/ - bitte in .mcpbignore aufnehmen"
               exit 1
             fi
           done
@@ -261,6 +326,7 @@ jobs:
       # Fehlender Zugangsdaten wegen scheitern darf ein Server dabei, am Bauen nicht.
       # Kein Release, kein Artefakt, bevor dieser Schritt durch ist.
       - name: Bundles entpacken und starten
+        if: inputs.runtime == 'python'
         run: |
           curl -LsSf "https://astral.sh/uv/$UV_VERSION/install.sh" | sh
           export PATH="$HOME/.local/bin:$PATH"
@@ -286,6 +352,30 @@ jobs:
               echo "OK: $(basename "$MCPB") - Server antwortet auf initialize"
             else
               echo "OK: $(basename "$MCPB") - gebaut; kein initialize (fehlende Zugangsdaten, hier erwartet)"
+            fi
+          done
+
+      # Dasselbe für einen Node-Server: Claude Desktop startet server.entry_point mit
+      # seinem eigenen Node, ohne etwas zu installieren. Ein Bundle, dem ein Modul
+      # fehlt, scheitert erst dort; hier wird jedes in einem leeren Ordner entpackt
+      # und gestartet. Ein Node-Server meldet sich laut docs/release.md auch ohne
+      # Zugangsdaten auf initialize, sonst kein Release. timeout fängt einen Server,
+      # der nach dem Ende von stdin nicht von selbst endet.
+      - name: Node-Bundles entpacken und starten
+        if: inputs.runtime == 'node'
+        run: |
+          INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+          for MCPB in "$RUNNER_TEMP"/dist/*.mcpb; do
+            DIR=$(mktemp -d)
+            unzip -q "$MCPB" -d "$DIR"
+            ENTRY=$(node -p "require('$DIR/manifest.json').server.entry_point")
+            OUT=$(printf '%s\n' "$INIT" | (cd "$DIR" && timeout 30 node "$ENTRY") 2>&1 | head -c 6000 || true)
+            if printf '%s' "$OUT" | grep -q '"serverInfo"'; then
+              echo "OK: $(basename "$MCPB") - Server antwortet auf initialize"
+            else
+              echo "::error::$(basename "$MCPB") antwortet nicht auf initialize:"
+              printf '%s\n' "$OUT"
+              exit 1
             fi
           done
 
