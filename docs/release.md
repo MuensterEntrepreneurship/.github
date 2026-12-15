@@ -3,7 +3,7 @@
 Baut die Claude-Desktop-Extension (`.mcpb`) des aufrufenden Repositories aus einem Tag
 `v<version>`, prüft Manifest, Tools-Liste und Installierbarkeit, erstellt das Release
 `v<version>` sowie das Rolling-Release `latest` und legt die Bundles als Artefakt
-`mcpb-bundles` ab.
+`mcpb-bundles` ab. Der Server darf in Python (Standard) oder in Node geschrieben sein.
 
 Datei: [`.github/workflows/release.yml`](../.github/workflows/release.yml)
 
@@ -22,6 +22,7 @@ jobs:
     uses: MuensterEntrepreneurship/.github/.github/workflows/release.yml@v1
     with:
       slug: sciebo
+      # runtime: node   # nur für einen Server in Node, sonst weglassen
     secrets: inherit
     permissions:
       contents: write
@@ -36,6 +37,7 @@ daran, und ein aufgerufener Workflow kann Rechte nur einschränken, nie erweiter
 | Eingabe | Pflicht | Bedeutung |
 |---------|---------|-----------|
 | `slug` | ja | Kurzname der Extension und Präfix aller Bundle-Dateinamen, `^[a-z0-9]+(-[a-z0-9]+)*$`. Wird nie aus dem Repository-Namen abgeleitet: das Repo heißt `mcp-sciebo`, die Dateien heißen `sciebo-v<version>.mcpb`. |
+| `runtime` | nein | `python` (Standard) oder `node`. Bestimmt, woher die Version kommt, ob vor dem Packen gebaut wird und wie das Bundle zur Probe gestartet wird. Ein Aufrufer ohne diese Eingabe bekommt genau den Ablauf von vorher. |
 
 ## Ausgaben
 
@@ -49,13 +51,28 @@ daran, und ein aufgerufener Workflow kann Rechte nur einschränken, nie erweiter
 
 ## Was das aufrufende Repository braucht
 
-- `manifest.json`, `pyproject.toml` und `uv.lock` im Repository-Root. Der Root ist das
-  Bundle-Verzeichnis.
+- `manifest.json` im Repository-Root. Der Root ist das Bundle-Verzeichnis.
 - `.mcpbignore` mit mindestens `.github/`, `dist/` und `.claude/`. `mcpb` schließt diese Pfade
   nicht selbst aus; der Workflow prüft nach dem Packen nach und bricht ab, wenn sie im Bundle
   liegen.
-- Dieselbe Version in `manifest.json`, `pyproject.toml`, gegebenenfalls `__init__.py` und im Tag
-  `v<version>`. Erlaubt ist `v<major>.<minor>.<patch>[-prerelease]`.
+- Die Version des Tags `v<version>` auch in `manifest.json`. Erlaubt ist
+  `v<major>.<minor>.<patch>[-prerelease]`.
+
+Mit `runtime: python` (Standard) außerdem:
+
+- `pyproject.toml` und `uv.lock` im Root, die Version auch in `pyproject.toml` und gegebenenfalls
+  in `__init__.py`.
+- `server.type` im Manifest ist nicht `node`.
+
+Mit `runtime: node` außerdem:
+
+- `package.json` und `package-lock.json` im Root, die Version auch in `package.json`.
+- `server.type` ist `node`, und `npm run build` erzeugt die Datei, die `server.entry_point` nennt:
+  einen Einstiegspunkt mit allen Abhängigkeiten, etwa mit esbuild gebündelt. Claude Desktop startet
+  ihn mit seinem eigenen Node und installiert nichts.
+- `.mcpbignore` hält `node_modules/` und den Quelltext aus dem Bundle; der Workflow bricht ab, wenn
+  `node_modules/` darin liegt.
+- Der Server antwortet auf `initialize`, auch ohne Zugangsdaten.
 - Jedes Tool aus `manifest.json` muss der `ENABLED_TOOLS`-Liste des Servers entsprechen; der
   Workflow vergleicht beide Mengen.
 - Optional `variants.json`, siehe unten.
@@ -78,12 +95,17 @@ Die Logik dafür steht in [`scripts/apply_variant.mjs`](../scripts/apply_variant
 
 Kein Release und kein Artefakt entstehen, bevor diese Schritte durch sind:
 
-1. `mcpb validate` auf dem Manifest, je Variante
-2. Bundle-Inhalt gegen `.github/`, `dist/`, `.claude/`
-3. `uv lock --check` im entpackten Bundle, damit `uv` beim Nutzer nicht still neu auflöst
-4. Server-Start im entpackten Bundle: ein Bundle kann fehlerfrei validieren und sich trotzdem nicht
-   installieren lassen, weil der Paketbau im entpackten Zustand scheitert. Fehlende Zugangsdaten
-   dürfen den Start scheitern lassen, der Bau nicht.
+1. `server.type` passt zur Laufzeit, die Versionen passen zum Tag
+2. `mcpb validate` auf dem Manifest, je Variante
+3. Nur bei `node`: `npm ci` und `npm run build`, danach muss `server.entry_point` existieren
+4. Bundle-Inhalt gegen `.github/`, `dist/`, `.claude/`, bei `node` auch gegen `node_modules/`
+5. Bei `python`: `uv lock --check` im entpackten Bundle, damit `uv` beim Nutzer nicht still neu
+   auflöst
+6. Server-Start im entpackten Bundle: ein Bundle kann fehlerfrei validieren und sich trotzdem nicht
+   installieren lassen. Bei `python` scheitert dann der Paketbau im entpackten Zustand; fehlende
+   Zugangsdaten dürfen den Start scheitern lassen, der Bau nicht. Bei `node` startet der Workflow
+   `server.entry_point` mit Node 24 in einem leeren Ordner und verlangt eine Antwort auf
+   `initialize`, sonst fehlt dem Bundle etwas.
 
 ## Rolling-Release `latest`
 
